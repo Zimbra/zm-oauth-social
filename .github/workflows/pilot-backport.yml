@@ -1,20 +1,23 @@
 name: SIT backport pilot
 
 on:
-  pull_request_target:
+  pull_request:
     branches:
       - feature/ZCICD-258-sit-10.1
-    types: [opened, reopened, synchronize, labeled, unlabeled, closed]
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+  push:
+    branches:
+      - feature/ZCICD-258-sit-10.1
 
 permissions:
   contents: read
 
 jobs:
   validate-labels:
-    if: github.event.action != 'closed'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - name: Check out trusted test SIT branch
+      - name: Check out test SIT branch scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.event.pull_request.base.sha }}
@@ -24,25 +27,68 @@ jobs:
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: bash .github/scripts/check-pilot-labels.sh
 
+  identify_merged_pr:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr_number: ${{ steps.find-pr.outputs.pr_number }}
+    steps:
+      - name: Find the merged PR for this squash commit
+        id: find-pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_BRANCH: feature/ZCICD-258-sit-10.1
+        run: |
+          set -euo pipefail
+          prs=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls")
+          matches=$(jq --arg base "$TARGET_BRANCH" --arg sha "$GITHUB_SHA" \
+            '[.[] | select(.base.ref == $base and .merged_at != null and .merge_commit_sha == $sha)]' \
+            <<< "$prs")
+          count=$(jq 'length' <<< "$matches")
+          if (( count == 0 )); then
+            echo "No merged test SIT PR is associated with this push; skipping."
+            echo "pr_number=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if (( count != 1 )); then
+            echo "::error::Expected exactly one merged test SIT PR for this commit; found $count."
+            exit 1
+          fi
+          pr_number=$(jq -r '.[0].number' <<< "$matches")
+          if [[ ! "$pr_number" =~ ^[0-9]+$ ]]; then
+            echo "::error::GitHub returned an invalid PR number."
+            exit 1
+          fi
+          pr=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}")
+          labels=$(jq -r '[.labels[].name] | .[]' <<< "$pr")
+          if ! grep -Fxq 'backport-develop' <<< "$labels" ||
+             grep -Eq '^(sit-only|security)$' <<< "$labels"; then
+            echo "PR #$pr_number is not labeled for backport; skipping."
+            echo "pr_number=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Found merged test SIT PR #$pr_number."
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+
   backport:
     if: >-
-      github.event.action == 'closed' &&
-      github.event.pull_request.merged == true &&
-      contains(github.event.pull_request.labels.*.name, 'backport-develop') &&
-      !contains(github.event.pull_request.labels.*.name, 'sit-only') &&
-      !contains(github.event.pull_request.labels.*.name, 'security')
+      needs.identify_merged_pr.outputs.pr_number != ''
     runs-on: ubuntu-latest
+    needs: identify_merged_pr
     permissions:
       contents: read
       pull-requests: write
     concurrency:
-      group: sit-pilot-backport-${{ github.event.pull_request.number }}
+      group: sit-pilot-backport-${{ needs.identify_merged_pr.outputs.pr_number }}
       cancel-in-progress: false
     steps:
-      - name: Check out trusted test SIT branch
+      - name: Check out merged test SIT commit
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -56,21 +102,18 @@ jobs:
       - name: Cherry-pick and create pilot PR
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ needs.identify_merged_pr.outputs.pr_number }}
+          MERGE_SHA: ${{ github.sha }}
         run: bash .github/scripts/pilot-backport.sh
 
       - name: Report failure on original PR
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_NUMBER: ${{ needs.identify_merged_pr.outputs.pr_number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body \
-            "@$PR_AUTHOR The SIT backport pilot failed. Please review the [workflow run]($RUN_URL) and handle the backport manually if needed."
+          if [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body \
+              "The SIT backport pilot failed. Please review the [workflow run]($RUN_URL) and handle the backport manually if needed."
+          fi
