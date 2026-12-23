@@ -47,3 +47,7 @@ Run the local label and Git integration tests with
 `bash .github/tests/test-pilot.sh`. These tests use a temporary local Git
 repository and a stub GitHub CLI; they do not exercise GitHub Actions or App
 permissions.
+
+---
+
+test bot changes
